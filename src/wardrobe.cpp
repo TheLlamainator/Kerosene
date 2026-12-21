@@ -168,6 +168,7 @@ constexpr uint32_t kJason = 0x072B3FF4u, kLucia = 0xD058819Fu;
 int g_who = 0;                 // 0 automatic (the character you are), 1 Jason, 2 Lucia
 bool g_ownedOnly = false, g_allGenders = false;  // 0.10.0: the whole catalog by default (people only saw what they owned)
 int g_catMenu = -1, g_cat = 0, g_wearingMenu = -1, g_outfitsMenu = -1, g_storySave = -1, g_storyDelete = -1;
+int g_searchAllMenu = -1;      // Search Clothing & Hair: every category of the catalog at once, by name or colour
 Contents g_c;                  // the last wardrobe read
 bool g_cOk = false;
 // Stay Undressed (0.9.2): the game dresses the character again when it rebuilds the look (walking into a safe house or
@@ -4930,6 +4931,7 @@ int buildMenu() {
     int clothing = ui::create("Clothing", "wardrobe_clothing");
     int body = ui::create("Hair & Body", "wardrobe_body");
     g_catMenu = ui::create("Category", "wardrobe_category");
+    g_searchAllMenu = ui::create("Search Clothing & Hair", "wardrobe_search_all");
     g_wearingMenu = ui::create("Wearing Now", "wardrobe_wearing");
     g_outfitsMenu = ui::create("Outfits", "wardrobe_outfits");
     g_storySave = ui::create("Save Current As", "wardrobe_outfits_save");
@@ -4984,6 +4986,9 @@ int buildMenu() {
         m.link("Clothing", clothing, "Every top, jacket, pants, shoes, hat, glasses, jewellery... Select any piece "
                                      "to put it on, owned or not.");
         m.link("Hair & Body", body, "Hairstyles, hair colour, facial hair, makeup, nails, tattoos, piercings, grills. Select any one to put it on.");
+        m.link("Search Clothing & Hair", g_searchAllMenu, i18n::tr("Search every clothing, hair and body category at once by "
+               "name, colour or category. Select a result to put it on or take it off."),
+               [] { search(g_searchAllMenu); });
         m.link("Body Layers", g_layersMenu, "Body layers that aren't clothing (body hair, brows, lashes, skin "
                "details): select one to take it off, again to put it back.")
             .markNew("0.12.1");
@@ -5078,6 +5083,59 @@ int buildMenu() {
                      [idv, l, worn] { setPiece(idv, l, !worn); })
                 .val([worn, has] { return i18n::tr(worn ? "Wearing" : has ? "Owned" : "Add"); });
         }
+    };
+
+    // Search Clothing & Hair: one search over every category of Clothing and Hair & Body (a category page only searches
+    // itself). Each row is the piece's name with its category, and works like a category page's row.
+    ui::get(g_searchAllMenu).rebuild = [](ui::Menu& m) {
+        reload();
+        header(m);
+        m.action("Search...", "Type part of a name or colour, e.g. \"denim\", \"red\", \"braids\" or \"sunglasses\".",
+                 [] { search(g_searchAllMenu); })
+            .val([] { return ui::get(g_searchAllMenu).filter.empty() ? i18n::tr("(type)") : "\"" + ui::get(g_searchAllMenu).filter + "\""; });
+        if (m.filter.empty()) return;
+        m.action("Clear Search", "Start a new search.", [] { ui::get(g_searchAllMenu).filter.clear(); ui::refresh(); });
+        const std::string f = util::lower(m.filter);
+        const std::vector<std::pair<uint32_t, uint32_t>> live = storyLivePieces();
+        constexpr int kMaxRows = 400;  // a short word ("a") matches thousands: keep the page quick to build and scroll
+        int shown = 0, matched = 0;
+        for (int i = 0; i < kItemCount; ++i) {
+            const CatItem& c = kItems[i];
+            if (c.cat >= kCatCount || isBody(c.id)) continue;
+            uint32_t liveCat = 0;
+            bool onLive = false;
+            for (const auto& [it, ct] : live) if (it == c.id) onLive = true, liveCat = ct;
+            const Owned* o = owned(c.id);
+            if (!fits(c) && !onLive && !(o && o->worn)) continue;
+            if (!onLive && g_ownedOnly && !o) continue;
+            const std::string name = label(c) + genderTag(c, g_allGenders || !fits(c));
+            const std::string cat = catTitle(c.cat, g_male == 1);
+            if (util::lower(name).find(f) == std::string::npos && util::lower(cat).find(f) == std::string::npos) continue;
+            if (++matched > kMaxRows) continue;
+            ++shown;
+            const std::string l = name + "  (" + cat + ")";
+            const uint32_t idv = c.id;
+            if (onLive) {
+                m.action(l, util::fmt(i18n::tr("Put on by Kerosene, not in the wardrobe (the game wouldn't add it). Select to take it off. Item 0x%08X.").c_str(), idv),
+                         [idv, liveCat, name] { storyLiveOff(idv, liveCat, name); })
+                    .val([] { return i18n::tr("Wearing"); });
+                continue;
+            }
+            const bool worn = o && o->worn;
+            const bool has = o != nullptr;
+            m.action(l,
+                     util::fmt("%s. Item 0x%08X.%s", i18n::tr(worn ? "Wearing it now (select to take it off)" : has ? "Select to put it on"
+                                                                                                                    : "Not in the wardrobe yet: select to add it and put it on").c_str(),
+                               idv, i18n::tr(c.gender == 1 ? " Men's." : c.gender == 2 ? " Women's." : "").c_str()) + flagNote(c),
+                     [idv, name, worn] { setPiece(idv, name, !worn); })
+                .val([worn, has] { return i18n::tr(worn ? "Wearing" : has ? "Owned" : "Add"); });
+        }
+        if (!matched)
+            m.info("No Matches", "Nothing in Clothing or Hair & Body has that in its name or category. Both Genders (on the "
+                   "Wardrobe page) lists the other gender's pieces too.");
+        else if (matched > shown)
+            m.info("More Matches", "Only the first ones are listed: type more of the name to narrow it down.",
+                   [shown, matched] { return util::fmt("%d / %d", shown, matched); });
     };
 
     ui::get(g_wearingMenu).rebuild = [](ui::Menu& m) {
