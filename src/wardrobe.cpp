@@ -168,7 +168,7 @@ int equip(int inv, const uint64_t guid[2], bool on, uint32_t reason) {
 // ============================================================================================
 //  Menu
 // ============================================================================================
-namespace gtafits { void ask(); }  // Import from gtafits.com (below, by tick)
+namespace gtafits { void ask(bool live = false); }  // Import from gtafits.com (below, by tick)
 namespace {
 constexpr uint32_t kJason = 0x072B3FF4u, kLucia = 0xD058819Fu;
 int g_who = 0;                 // 0 automatic (the character you are), 1 Jason, 2 Lucia
@@ -3626,6 +3626,8 @@ void liveRows(ui::Menu& m) {
     m.link("Search Clothing & Hair", g_liveSearch, i18n::tr("Search every clothing, hair and body category at once by "
            "name, colour or category. Select a result to put it on or take it off."),
            [] { search(g_liveSearch); });
+    m.action("Import from gtafits.com", i18n::tr("Paste an outfit link from gtafits.com (Ctrl+V): every piece that fits "
+             "this body goes on. Only that page is downloaded, when you import one."), [] { gtafits::ask(true); });
     m.link("Outfits", g_liveOutfits, i18n::tr("Saved outfits of any model, every piece exact. Wear one and a ped of "
                                               "another model becomes that model in it. 15 slots, more at the bottom."));
     if (g_liveMode == Live::Npc) {
@@ -5485,7 +5487,10 @@ void start(const std::string& text) {
 #endif
 }
 
-void ask() {
+bool g_live = false;  // asked from the live pages (a model you became): pieces go on one by one, as there
+
+void ask(bool live) {
+    g_live = live;
     ui::textInput(i18n::tr("gtafits.com outfit link or number (Ctrl+V pastes):"), "", [](const std::string& s) { start(s); });
 }
 
@@ -5501,6 +5506,18 @@ void tick() {
     g_state = 0;
     if (!err.empty()) return util::notify(i18n::tr("Import failed: %s").c_str(), i18n::tr(err).c_str());
     util::log("wardrobe: gtafits import \"%s\": %zu pieces on the page", title.c_str(), ids.size());
+    if (g_live) {  // the live pages: each piece that fits this body goes on, like a live Category page's row
+        const Body body = liveBody();
+        int put = 0, skipped = 0;
+        for (uint32_t id : ids) {
+            const CatItem* c = catalog(id);
+            if (!c || isBody(id) || !fitsBody(int(c - kItems), body)) { ++skipped; continue; }
+            livePut(id, label(*c));
+            ++put;
+        }
+        if (!put) return util::notify(i18n::tr("\"%s\": none of its %zu pieces fit this body").c_str(), title.c_str(), ids.size());
+        return util::notify(i18n::tr("%s: putting on %d pieces (%d left out)").c_str(), title.empty() ? "gtafits.com" : title.c_str(), put, skipped);
+    }
     if (!reload()) return util::notify("Wardrobe unavailable: %s", i18n::tr(g_cWhy).c_str());
     std::string list;
     int mine = 0, other = 0, unknown = 0;
