@@ -513,6 +513,9 @@ std::set<uint32_t> g_giveRefused;  // asked once per session: the give wait is 2
 // "override 8C8642BF" after the gloves), and the first override cleared was kept as "the story outfit": Restore Story
 // Outfit then dressed the character in the gloves.
 std::set<uint32_t> g_given;
+// The last gtafits import's pieces: one the game's build leaves out goes on by hand even when it wasn't on before (a
+// bought Square Scoop Sports Bra under Lucia's open jersey was left out, and she was shirtless).
+std::set<uint32_t> g_importHand;
 bool g_bakeHold = false;  // 0.13.1: a batch of changes to a look from Wear Their Look: one build of the look at the end, not one per piece
 // #75: the outfit's live-look pieces on the story character, checked after the wardrobe's build has landed (dressStoryLive).
 struct LiveResult { int put = 0, off = 0, rounds = 0; std::vector<uint32_t> missing; };
@@ -4349,7 +4352,7 @@ Composed composeStory(const Ped& sp, const std::vector<uint32_t>& items, const s
         if (has(on, id)) c.taken.push_back(id);
         // By hand only what was showing before or isn't the wardrobe's: a wardrobe piece the build leaves out and that
         // wasn't on doesn't show on this body either way (trying cost 3 s of waiting for a change that never comes).
-        else if (!has(live, id) && !has(wasOn, id)) c.skipped.push_back(id);
+        else if (!has(live, id) && !has(wasOn, id) && !g_importHand.count(id)) c.skipped.push_back(id);
         else hand.push_back(id);
     }
     for (uint32_t id : outside) hand.push_back(id);  // 0.12.1: never in the build, so always by hand
@@ -5570,8 +5573,12 @@ void tick() {
     // and they stay in the wardrobe. Only pieces with room in the wardrobe: hairstyles, hair colours and facial hair
     // have none (Add All's notes) and go on as they did.
     std::vector<uint32_t> buy;
-    for (const std::string& h : util::split(list, ','))
-        if (const uint32_t id = uint32_t(strtoul(h.c_str(), nullptr, 16)); id && !owned(id)) buy.push_back(id);
+    g_importHand.clear();
+    for (const std::string& h : util::split(list, ',')) {
+        const uint32_t id = uint32_t(strtoul(h.c_str(), nullptr, 16));
+        if (id) g_importHand.insert(id);
+        if (id && !owned(id)) buy.push_back(id);
+    }
     const std::string what = title.empty() ? i18n::tr("the imported outfit") : "\"" + title + "\"";
     if (buy.empty()) return applyList(list, what);
     const Ped ped = storyPed();
