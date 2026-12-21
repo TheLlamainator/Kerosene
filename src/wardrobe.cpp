@@ -16,8 +16,13 @@
 // (github.com/xuanwoa, pull request #15).
 #include "kerosene.h"
 
+#include "workshop.h"  // net::fetch: Import from gtafits.com
+
 #include <algorithm>
+#include <atomic>
+#include <cstring>
 #include <map>
+#include <mutex>
 #include <set>
 #include <ctime>
 #include <cstdarg>
@@ -163,6 +168,7 @@ int equip(int inv, const uint64_t guid[2], bool on, uint32_t reason) {
 // ============================================================================================
 //  Menu
 // ============================================================================================
+namespace gtafits { void ask(); }  // Import from gtafits.com (below, by tick)
 namespace {
 constexpr uint32_t kJason = 0x072B3FF4u, kLucia = 0xD058819Fu;
 int g_who = 0;                 // 0 automatic (the character you are), 1 Jason, 2 Lucia
@@ -5031,6 +5037,9 @@ int buildMenu() {
         m.link("Search Clothing & Hair", g_searchAllMenu, i18n::tr("Search every clothing, hair and body category at once by "
                "name, colour or category. Select a result to put it on or take it off."),
                [] { search(g_searchAllMenu); });
+        m.action("Import from gtafits.com", i18n::tr("Paste an outfit link from gtafits.com (Ctrl+V) and the character "
+                 "changes into it: the pieces that are theirs (a matching outfit has some for each). Only that page is "
+                 "downloaded, when you import one."), [] { gtafits::ask(); });
         m.link("Body Layers", g_layersMenu, "Body layers that aren't clothing (body hair, brows, lashes, skin "
                "details): select one to take it off, again to put it back.")
             .markNew("0.12.1");
@@ -5371,7 +5380,149 @@ int buildMenu() {
 
 // Stay Undressed: UI fiber, no waiting. A look is a few pointer reads under SEH; a removal is only made when clothes are
 // really on the character, and never while a wardrobe job is running.
+// ---- Import from gtafits.com ----------------------------------------------------------------------------------------
+// An outfit page on gtafits.com (https://gtafits.com/outfit/<number>) lists its pieces in a table whose pictures are
+// named after the game's own item hash (.../renders-v2/256/f800af82.webp is Assorted Thrift Rings (Silver), 0xF800AF82).
+// Import reads those hashes and puts on the ones that are in the catalog and fit the character (a "matching" outfit has
+// pieces for both: each gets theirs). Only that one page is asked for, and only when the player imports one.
+namespace gtafits {
+std::mutex g_mx;
+std::atomic<int> g_state{0};   // 0 idle, 1 downloading, 2 answer ready (g_ids / g_err), read by importTick
+std::vector<uint32_t> g_ids;   // every piece hash on the page, in its order
+std::string g_title, g_err;
+
+// The outfit's number from a link or a bare number ("https://gtafits.com/outfit/1402995299", "1402995299").
+std::string outfitNumber(const std::string& text) {
+    std::string t = util::trim(text);
+    const size_t at = t.find("/outfit/");
+    if (at != std::string::npos) t = t.substr(at + 8);
+    std::string n;
+    for (char ch : t) {
+        if (ch >= '0' && ch <= '9') n += ch;
+        else if (!n.empty()) break;
+    }
+    return n.size() >= 3 && n.size() <= 20 ? n : std::string();
+}
+
+std::string unescape(std::string s) {
+    const std::pair<const char*, const char*> kEnt[] = {{"&amp;", "&"}, {"&quot;", "\""}, {"&#x27;", "'"}, {"&#39;", "'"}, {"&lt;", "<"}, {"&gt;", ">"}};
+    for (const auto& [from, to] : kEnt)
+        for (size_t p = s.find(from); p != std::string::npos; p = s.find(from, p + strlen(to))) s.replace(p, strlen(from), to);
+    return s;
+}
+
+// The page's piece table: each row starts "<tr><td><img src=\".../<8 hex>.webp\"". The title is og:title's
+// "<name> - GTA 6 Outfit ...".
+void parse(const std::string& html, std::vector<uint32_t>* ids, std::string* title) {
+    for (size_t p = html.find("<tr><td><img src=\""); p != std::string::npos; p = html.find("<tr><td><img src=\"", p + 1)) {
+        const size_t q = html.find('"', p + 18);
+        if (q == std::string::npos) break;
+        const std::string src = html.substr(p + 18, q - p - 18);
+        const size_t dot = src.rfind('.'), slash = src.rfind('/');
+        if (dot == std::string::npos || slash == std::string::npos || dot - slash - 1 != 8) continue;
+        const std::string hex = src.substr(slash + 1, 8);
+        if (hex.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos) continue;
+        const uint32_t id = uint32_t(strtoul(hex.c_str(), nullptr, 16));
+        if (id && std::find(ids->begin(), ids->end(), id) == ids->end()) ids->push_back(id);
+    }
+    const size_t og = html.find("property=\"og:title\" content=\"");
+    if (og != std::string::npos) {
+        const size_t s = og + 29, e = html.find('"', s);
+        if (e != std::string::npos) {
+            std::string t = unescape(html.substr(s, e - s));
+            const size_t cut = t.find(" - GTA 6 Outfit");
+            *title = cut != std::string::npos ? t.substr(0, cut) : t;
+        }
+    }
+}
+
+#if defined(_WIN32)
+HMODULE g_self = nullptr;
+std::wstring g_path;
+DWORD WINAPI worker(void*) {
+    net::Request r;
+    r.host = L"gtafits.com";
+    r.path = g_path;
+    r.maxBytes = 4u << 20;
+    r.accept = "text/html";
+    r.purpose = "wardrobe import";
+    r.readTimeoutMs = 12000;
+    net::Answer a;
+    std::vector<uint32_t> ids;
+    std::string title, err;
+    if (!net::fetch(r, &a) && a.status == 0) err = a.error.empty() ? "no answer from gtafits.com" : a.error;
+    else if (a.status == 404) err = "gtafits.com has no outfit with that number";
+    else if (a.status != 200) err = util::fmt("gtafits.com answered %d", a.status);
+    else {
+        parse(a.body, &ids, &title);
+        if (ids.empty()) err = "no pieces found on that page";
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_mx);
+        g_ids = std::move(ids), g_title = std::move(title), g_err = std::move(err);
+    }
+    g_state = 2;
+    FreeLibraryAndExitThread(g_self, 0);
+}
+#endif
+
+void start(const std::string& text) {
+    const std::string n = outfitNumber(text);
+    if (n.empty()) return util::notify("%s", i18n::tr("Paste a gtafits.com outfit link, e.g. gtafits.com/outfit/1402995299").c_str());
+    if (g_state.load() == 1) return util::notify("%s", i18n::tr("Still importing the last outfit").c_str());
+#if defined(_WIN32)
+    HMODULE self = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&worker), &self)) return;
+    g_self = self;
+    g_path = util::toWide("/outfit/" + n);
+    g_state = 1;
+    HANDLE h = CreateThread(nullptr, 256 * 1024, worker, nullptr, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+    if (!h) { g_state = 0; FreeLibrary(self); return util::notify("%s", i18n::tr("Import: couldn't start the download").c_str()); }
+    CloseHandle(h);
+    util::toast(i18n::tr("Importing outfit %s from gtafits.com...").c_str(), n.c_str());
+#else
+    util::notify("%s", i18n::tr("Import from gtafits.com needs Windows").c_str());
+#endif
+}
+
+void ask() {
+    ui::textInput(i18n::tr("gtafits.com outfit link or number (Ctrl+V pastes):"), "", [](const std::string& s) { start(s); });
+}
+
+// Main thread, every tick: an answer that came in is put on the character (the same way a saved outfit goes on).
+void tick() {
+    if (g_state.load() != 2) return;
+    std::vector<uint32_t> ids;
+    std::string title, err;
+    {
+        std::lock_guard<std::mutex> lk(g_mx);
+        ids.swap(g_ids), title.swap(g_title), err.swap(g_err);
+    }
+    g_state = 0;
+    if (!err.empty()) return util::notify(i18n::tr("Import failed: %s").c_str(), i18n::tr(err).c_str());
+    util::log("wardrobe: gtafits import \"%s\": %zu pieces on the page", title.c_str(), ids.size());
+    if (!reload()) return util::notify("Wardrobe unavailable: %s", i18n::tr(g_cWhy).c_str());
+    std::string list;
+    int mine = 0, other = 0, unknown = 0;
+    for (uint32_t id : ids) {
+        const CatItem* c = catalog(id);
+        if (!c || isBody(id)) { ++unknown; util::log("wardrobe: gtafits import: 0x%08X isn't in the catalog", id); continue; }
+        if (!genderFits(*c, g_male == 1, g_storyKey)) { ++other; continue; }
+        list += (list.empty() ? "" : ",") + util::fmt("%08X", id);
+        ++mine;
+    }
+    if (!mine)
+        return util::notify(i18n::tr("\"%s\": none of its %zu pieces fit %s").c_str(), title.c_str(), ids.size(), whoLabel().c_str());
+    std::string note = util::fmt(i18n::tr("%d pieces").c_str(), mine);
+    if (other) note += util::fmt(i18n::tr(", %d for the other character left out").c_str(), other);
+    if (unknown) note += util::fmt(i18n::tr(", %d not found").c_str(), unknown);
+    util::notify("%s: %s", title.empty() ? "gtafits.com" : title.c_str(), note.c_str());
+    applyList(list, title.empty() ? i18n::tr("the imported outfit") : "\"" + title + "\"");
+}
+}  // namespace gtafits
+
 void tick(double now) {
+    gtafits::tick();
     pinTick(now);
     liveTick(now);
     saveChangesTick(now);  // 0.14.2 (#364)
