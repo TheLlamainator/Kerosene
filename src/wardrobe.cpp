@@ -5564,7 +5564,39 @@ void tick() {
     if (other) note += util::fmt(i18n::tr(", %d for the other character left out").c_str(), other);
     if (unknown) note += util::fmt(i18n::tr(", %d not found").c_str(), unknown);
     util::notify("%s: %s", title.empty() ? "gtafits.com" : title.c_str(), note.c_str());
-    applyList(list, title.empty() ? i18n::tr("the imported outfit") : "\"" + title + "\"");
+    // The pieces the character doesn't own go into their wardrobe first, through the game's own purchase transaction
+    // (as Add All to Wardrobe, no cash), so the game counts the outfit as theirs ("not all clothes are owned" otherwise)
+    // and they stay in the wardrobe. Only pieces with room in the wardrobe: hairstyles, hair colours and facial hair
+    // have none (Add All's notes) and go on as they did.
+    std::vector<uint32_t> buy;
+    for (const std::string& h : util::split(list, ','))
+        if (const uint32_t id = uint32_t(strtoul(h.c_str(), nullptr, 16)); id && !owned(id)) buy.push_back(id);
+    const std::string what = title.empty() ? i18n::tr("the imported outfit") : "\"" + title + "\"";
+    if (buy.empty()) return applyList(list, what);
+    const Ped ped = storyPed();
+    jobs::post(i18n::tr("Adding the outfit to the wardrobe").c_str(), [buy, ped, list, what] {
+        reload();
+        std::vector<uint32_t> todo;
+        for (uint32_t id : buy) {
+            if (owned(id)) continue;
+            wallet::SlotOwner so[8];
+            const int offers = wallet::slotOwners(ped, id, 0, so, 8);
+            bool room = false;
+            for (int j = 0; j < offers && j < 8 && !room; ++j)
+                room = so[j].fits > 0 && so[j].guid[0] == g_c.wardrobe[0] && so[j].guid[1] == g_c.wardrobe[1];
+            if (offers >= 0 && !room) continue;
+            todo.push_back(id);
+        }
+        int kept = 0, refused = 0, r = 3;
+        if (!todo.empty() && storyPed() == ped) {
+            r = wallet::addItems(ped, todo.data(), int(todo.size()), &kept, &refused);
+            WAIT(600);
+            reload();
+        }
+        util::log("wardrobe: gtafits import: %zu pieces not owned, %zu with wardrobe room: transaction %d, %d kept, %d without a slot",
+                  buy.size(), todo.size(), r, kept, refused);
+        applyList(list, what);
+    });
 }
 }  // namespace gtafits
 
