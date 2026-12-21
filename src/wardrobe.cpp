@@ -5613,9 +5613,19 @@ void tick() {
         }
         if (buy.empty()) return applyList(list, what);
         reload();
-        std::vector<uint32_t> todo;
+        std::vector<uint32_t> todo, drop;
+        std::string still;
         for (uint32_t id : buy) {
             if (owned(id)) continue;
+            // A locked piece (one the game unlocks itself, e.g. Relaxed Pressed Crease Pants (Cream) 3266B406) books
+            // and shows as owned, but the game takes it back when the save loads, and it then keeps the outfit from
+            // being saved in the game's wardrobe. Left out until the game unlocks it.
+            const CatItem* lc = catalog(id);
+            if (lc && (lc->flags & kFlagLocked)) {
+                still += (still.empty() ? "" : ", ") + itemName(id) + i18n::tr(" (locked)");
+                drop.push_back(id);
+                continue;
+            }
             wallet::SlotOwner so[8];
             const int offers = wallet::slotOwners(ped, id, 0, so, 8);
             bool room = false;
@@ -5634,10 +5644,8 @@ void tick() {
                   buy.size(), todo.size(), r, kept, refused);
         // What the transaction didn't book (a hairstyle, a piece it refused) goes through the game's give, as selecting a
         // piece that isn't in the wardrobe yet does; the game won't save an outfit with a piece the character doesn't own.
-        std::string still;
-        std::vector<uint32_t> drop;
         for (uint32_t id : buy) {
-            if (owned(id) || storyPed() != ped) continue;
+            if (owned(id) || storyPed() != ped || std::find(drop.begin(), drop.end(), id) != drop.end()) continue;
             if (!ensureOwned(id)) {
                 still += (still.empty() ? "" : ", ") + itemName(id);
                 drop.push_back(id);
