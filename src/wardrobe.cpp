@@ -5536,17 +5536,31 @@ void tick() {
     // Whose a piece is: it has to be made for this body (an item is one body's: a piece tagged for both Jason and Lucia
     // is still only one of them, and Lucia's jersey on Jason tore his torso), and in this character's section of the
     // page when the page has sections.
-    auto isMine = [](const Piece& x, const CatItem& c, bool male, int key) {
-        if (!genderFits(c, male, key)) return false;
-        return !x.who || (x.who & (male ? kJason : kLucia)) != 0;
+    // A piece in this character's section that's made for the other body is swapped for its twin made for this one: the
+    // same name in the same category (gtafits lists one item for both, e.g. Velasco 2 Jersey 45D40B48 is Lucia's, and
+    // Jason's is 56D63153). Returns the piece to put on, or nullptr when it isn't this character's.
+    auto mineAs = [](const Piece& x, const CatItem* c, bool male, int key) -> const CatItem* {
+        if (x.who && !(x.who & (male ? kJason : kLucia))) return nullptr;
+        if (genderFits(*c, male, key)) return c;
+        if (!x.who) return nullptr;  // no sections: the page says nothing about whose it is
+        const std::string name = label(*c);
+        for (int i = 0; i < kItemCount; ++i) {
+            const CatItem& t = kItems[i];
+            if (t.id != c->id && t.cat == c->cat && genderFits(t, male, key) && label(t) == name) {
+                util::log("wardrobe: gtafits import: %08X %s is the other body's, %08X goes on instead", c->id, name.c_str(), t.id);
+                return &t;
+            }
+        }
+        return nullptr;
     };
     if (g_live) {  // the live pages: each piece of this body's section goes on, like a live Category page's row
         const Body body = liveBody();
         int put = 0, skipped = 0;
         for (const Piece& x : ids) {
-            const CatItem* c = catalog(x.id);
-            if (!c || isBody(x.id) || !isMine(x, *c, body.male, body.key)) { ++skipped; continue; }
-            livePut(x.id, label(*c));
+            const CatItem* c0 = catalog(x.id);
+            const CatItem* c = c0 && !isBody(x.id) ? mineAs(x, c0, body.male, body.key) : nullptr;
+            if (!c) { ++skipped; continue; }
+            livePut(c->id, label(*c));
             ++put;
         }
         if (!put) return util::notify(i18n::tr("\"%s\": none of its %zu pieces are for this character").c_str(), title.c_str(), ids.size());
@@ -5556,10 +5570,13 @@ void tick() {
     std::string list;
     int mine = 0, other = 0, unknown = 0;
     for (const Piece& x : ids) {
-        const CatItem* c = catalog(x.id);
-        if (!c || isBody(x.id)) { ++unknown; util::log("wardrobe: gtafits import: 0x%08X isn't in the catalog", x.id); continue; }
-        if (!isMine(x, *c, g_male == 1, g_storyKey)) { ++other; continue; }
-        list += (list.empty() ? "" : ",") + util::fmt("%08X", x.id);
+        const CatItem* c0 = catalog(x.id);
+        if (!c0 || isBody(x.id)) { ++unknown; util::log("wardrobe: gtafits import: 0x%08X isn't in the catalog", x.id); continue; }
+        const CatItem* c = mineAs(x, c0, g_male == 1, g_storyKey);
+        if (!c) { ++other; continue; }
+        const std::string hex = util::fmt("%08X", c->id);
+        if (list.find(hex) != std::string::npos) continue;  // the page's own twin and a swapped one: once
+        list += (list.empty() ? "" : ",") + hex;
         ++mine;
     }
     if (!mine)
