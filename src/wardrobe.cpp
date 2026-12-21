@@ -5620,6 +5620,17 @@ void tick() {
         }
         util::log("wardrobe: gtafits import: %zu pieces not owned, %zu with wardrobe room: transaction %d, %d kept, %d without a slot",
                   buy.size(), todo.size(), r, kept, refused);
+        // What the transaction didn't book (a hairstyle, a piece it refused) goes through the game's give, as selecting a
+        // piece that isn't in the wardrobe yet does; the game won't save an outfit with a piece the character doesn't own.
+        std::string still;
+        for (uint32_t id : buy) {
+            if (owned(id) || storyPed() != ped) continue;
+            if (!ensureOwned(id)) still += (still.empty() ? "" : ", ") + itemName(id) + util::fmt(" (%08X)", id);
+        }
+        if (!still.empty()) {
+            util::log("wardrobe: gtafits import: still not owned: %s", still.c_str());
+            util::notify(i18n::tr("Not in the wardrobe (the game wouldn't add it): %s").c_str(), still.c_str());
+        }
         applyList(list, what);
     });
 }
