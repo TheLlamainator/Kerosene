@@ -5390,7 +5390,9 @@ int buildMenu() {
 namespace gtafits {
 std::mutex g_mx;
 std::atomic<int> g_state{0};   // 0 idle, 1 downloading, 2 answer ready (g_ids / g_err), read by importTick
-std::vector<uint32_t> g_ids;   // every piece hash on the page, in its order
+enum : int { kJason = 1, kLucia = 2 };
+struct Piece { uint32_t id; int who; };  // who: kJason | kLucia from the page's Character tags, 0 not said
+std::vector<Piece> g_ids;      // every piece on the page, in its order
 std::string g_title, g_err;
 
 // The outfit's number from a link or a bare number ("https://gtafits.com/outfit/1402995299", "1402995299").
@@ -5413,9 +5415,32 @@ std::string unescape(std::string s) {
     return s;
 }
 
-// The page's piece table: each row starts "<tr><td><img src=\".../<8 hex>.webp\"". The title is og:title's
-// "<name> - GTA 6 Outfit ...".
-void parse(const std::string& html, std::vector<uint32_t>* ids, std::string* title) {
+bool hex8(const std::string& s) { return s.size() == 8 && s.find_first_not_of("0123456789abcdefABCDEF") == std::string::npos; }
+
+// The page has the outfit's data in it: its "units" (pieces), each ending in "internal_id":"<8 hex>" (the game's item
+// hash) and carrying the site's Character tags ("tag":"Jason" / "tag":"Lucia"): its Jason and Lucia sections. Without
+// that data, the piece table: each row starts "<tr><td><img src=\".../<8 hex>.webp\"" (no sections). The title is
+// og:title's "<name> - GTA 6 Outfit ...".
+void parse(const std::string& html, std::vector<Piece>* ids, std::string* title) {
+    auto add = [ids](uint32_t id, int who) {
+        for (Piece& x : *ids) if (x.id == id) { x.who |= who; return; }
+        if (id) ids->push_back({id, who});
+    };
+    const std::string key = "\"internal_id\":\"";
+    size_t from = html.find("\"units\":[");
+    if (from != std::string::npos) {
+        const size_t end = html.find("],\"facets\"", from);  // this outfit's pieces only, never another outfit's on the page
+        for (size_t p = html.find(key, from); p != std::string::npos && (end == std::string::npos || p < end); p = html.find(key, p + 1)) {
+            const std::string hex = html.substr(p + key.size(), 8);
+            if (!hex8(hex) || html.compare(p + key.size() + 8, 1, "\"") != 0) continue;
+            const std::string unit = html.substr(from, p - from);  // this piece's fields (the last one is its internal_id)
+            const int who = (unit.find("\"tag\":\"Jason\"") != std::string::npos ? kJason : 0) |
+                            (unit.find("\"tag\":\"Lucia\"") != std::string::npos ? kLucia : 0);
+            add(uint32_t(strtoul(hex.c_str(), nullptr, 16)), who);
+            from = p + key.size() + 9;
+        }
+    }
+    if (ids->empty())
     for (size_t p = html.find("<tr><td><img src=\""); p != std::string::npos; p = html.find("<tr><td><img src=\"", p + 1)) {
         const size_t q = html.find('"', p + 18);
         if (q == std::string::npos) break;
@@ -5423,9 +5448,8 @@ void parse(const std::string& html, std::vector<uint32_t>* ids, std::string* tit
         const size_t dot = src.rfind('.'), slash = src.rfind('/');
         if (dot == std::string::npos || slash == std::string::npos || dot - slash - 1 != 8) continue;
         const std::string hex = src.substr(slash + 1, 8);
-        if (hex.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos) continue;
-        const uint32_t id = uint32_t(strtoul(hex.c_str(), nullptr, 16));
-        if (id && std::find(ids->begin(), ids->end(), id) == ids->end()) ids->push_back(id);
+        if (!hex8(hex)) continue;
+        add(uint32_t(strtoul(hex.c_str(), nullptr, 16)), 0);
     }
     const size_t og = html.find("property=\"og:title\" content=\"");
     if (og != std::string::npos) {
@@ -5450,7 +5474,7 @@ DWORD WINAPI worker(void*) {
     r.purpose = "wardrobe import";
     r.readTimeoutMs = 12000;
     net::Answer a;
-    std::vector<uint32_t> ids;
+    std::vector<Piece> ids;
     std::string title, err;
     if (!net::fetch(r, &a) && a.status == 0) err = a.error.empty() ? "no answer from gtafits.com" : a.error;
     else if (a.status == 404) err = "gtafits.com has no outfit with that number";
@@ -5497,7 +5521,7 @@ void ask(bool live) {
 // Main thread, every tick: an answer that came in is put on the character (the same way a saved outfit goes on).
 void tick() {
     if (g_state.load() != 2) return;
-    std::vector<uint32_t> ids;
+    std::vector<Piece> ids;
     std::string title, err;
     {
         std::lock_guard<std::mutex> lk(g_mx);
@@ -5506,26 +5530,32 @@ void tick() {
     g_state = 0;
     if (!err.empty()) return util::notify(i18n::tr("Import failed: %s").c_str(), i18n::tr(err).c_str());
     util::log("wardrobe: gtafits import \"%s\": %zu pieces on the page", title.c_str(), ids.size());
-    if (g_live) {  // the live pages: each piece that fits this body goes on, like a live Category page's row
+    // Whose a piece is: the page's Jason / Lucia section when it says (a piece in both goes on both); else, for a page
+    // without sections, whether it's made for this body.
+    auto isMine = [](const Piece& x, const CatItem& c, bool male, int key) {
+        if (x.who) return (x.who & (male ? kJason : kLucia)) != 0;
+        return genderFits(c, male, key);
+    };
+    if (g_live) {  // the live pages: each piece of this body's section goes on, like a live Category page's row
         const Body body = liveBody();
         int put = 0, skipped = 0;
-        for (uint32_t id : ids) {
-            const CatItem* c = catalog(id);
-            if (!c || isBody(id) || !fitsBody(int(c - kItems), body)) { ++skipped; continue; }
-            livePut(id, label(*c));
+        for (const Piece& x : ids) {
+            const CatItem* c = catalog(x.id);
+            if (!c || isBody(x.id) || !isMine(x, *c, body.male, body.key)) { ++skipped; continue; }
+            livePut(x.id, label(*c));
             ++put;
         }
-        if (!put) return util::notify(i18n::tr("\"%s\": none of its %zu pieces fit this body").c_str(), title.c_str(), ids.size());
+        if (!put) return util::notify(i18n::tr("\"%s\": none of its %zu pieces are for this character").c_str(), title.c_str(), ids.size());
         return util::notify(i18n::tr("%s: putting on %d pieces (%d left out)").c_str(), title.empty() ? "gtafits.com" : title.c_str(), put, skipped);
     }
     if (!reload()) return util::notify("Wardrobe unavailable: %s", i18n::tr(g_cWhy).c_str());
     std::string list;
     int mine = 0, other = 0, unknown = 0;
-    for (uint32_t id : ids) {
-        const CatItem* c = catalog(id);
-        if (!c || isBody(id)) { ++unknown; util::log("wardrobe: gtafits import: 0x%08X isn't in the catalog", id); continue; }
-        if (!genderFits(*c, g_male == 1, g_storyKey)) { ++other; continue; }
-        list += (list.empty() ? "" : ",") + util::fmt("%08X", id);
+    for (const Piece& x : ids) {
+        const CatItem* c = catalog(x.id);
+        if (!c || isBody(x.id)) { ++unknown; util::log("wardrobe: gtafits import: 0x%08X isn't in the catalog", x.id); continue; }
+        if (!isMine(x, *c, g_male == 1, g_storyKey)) { ++other; continue; }
+        list += (list.empty() ? "" : ",") + util::fmt("%08X", x.id);
         ++mine;
     }
     if (!mine)
