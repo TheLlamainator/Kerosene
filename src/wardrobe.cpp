@@ -5530,11 +5530,12 @@ void tick() {
     g_state = 0;
     if (!err.empty()) return util::notify(i18n::tr("Import failed: %s").c_str(), i18n::tr(err).c_str());
     util::log("wardrobe: gtafits import \"%s\": %zu pieces on the page", title.c_str(), ids.size());
-    // Whose a piece is: the page's Jason / Lucia section when it says (a piece in both goes on both); else, for a page
-    // without sections, whether it's made for this body.
+    // Whose a piece is: it has to be made for this body (an item is one body's: a piece tagged for both Jason and Lucia
+    // is still only one of them, and Lucia's jersey on Jason tore his torso), and in this character's section of the
+    // page when the page has sections.
     auto isMine = [](const Piece& x, const CatItem& c, bool male, int key) {
-        if (x.who) return (x.who & (male ? kJason : kLucia)) != 0;
-        return genderFits(c, male, key);
+        if (!genderFits(c, male, key)) return false;
+        return !x.who || (x.who & (male ? kJason : kLucia)) != 0;
     };
     if (g_live) {  // the live pages: each piece of this body's section goes on, like a live Category page's row
         const Body body = liveBody();
