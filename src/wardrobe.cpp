@@ -1751,6 +1751,7 @@ enum class Live { Self, Npc, Story };  // Story (#40): Jason's or Lucia's own pe
 Live g_liveMode = Live::Self;
 Ped g_npc;                     // the NPC Inspector's ped, for Live::Npc
 int g_liveMenu = -1, g_liveWearing = -1, g_liveClothing = -1, g_liveBody = -1, g_liveCat = -1, g_liveOutfits = -1, g_liveLooks = -1;
+int g_liveSearch = -1;         // Search Clothing & Hair on the live pages (a model you became, an NPC)
 int g_outfitSave = -1, g_outfitDelete = -1;  // the outfit slots' Save Current As... and Delete pages
 // Extra Pieces (0.11.0): the pieces outside the catalog, grouped (a category, -2 story outfit pieces, -3 phone cases,
 // -1 the kit pieces the game's tables don't place), for Jason / Lucia (g_extraStory) or the live pages' ped.
@@ -3616,6 +3617,9 @@ void liveRows(ui::Menu& m) {
         ;
     m.link("Clothing", g_liveClothing, "Every top, jacket, pair of pants, shoes, hat, glasses, jewellery... Select any piece to put it on.");
     m.link("Hair & Body", g_liveBody, "Hairstyles, hair colour, facial hair, makeup, nails, tattoos, piercings, grills. Select any one to put it on.");
+    m.link("Search Clothing & Hair", g_liveSearch, i18n::tr("Search every clothing, hair and body category at once by "
+           "name, colour or category. Select a result to put it on or take it off."),
+           [] { search(g_liveSearch); });
     m.link("Outfits", g_liveOutfits, i18n::tr("Saved outfits of any model, every piece exact. Wear one and a ped of "
                                               "another model becomes that model in it. 15 slots, more at the bottom."));
     if (g_liveMode == Live::Npc) {
@@ -3779,6 +3783,7 @@ void buildLiveMenus() {
     g_liveClothing = ui::create("Clothing", "wardrobe_live_clothing");
     g_liveBody = ui::create("Hair & Body", "wardrobe_live_body");
     g_liveCat = ui::create("Category", "wardrobe_live_category");
+    g_liveSearch = ui::create("Search Clothing & Hair", "wardrobe_live_search");
     g_liveOutfits = ui::create("Outfits", "wardrobe_live_outfits");
     g_liveLooks = ui::create("Character Looks", "wardrobe_live_looks");
     g_outfitSave = ui::create("Save Current As", "wardrobe_outfit_save");
@@ -3873,6 +3878,43 @@ void buildLiveMenus() {
                      [idv, l, wearing] { if (wearing) liveOff(idv, 0, l); else livePut(idv, l); })
                 .val([wearing] { return i18n::tr(wearing ? "Wearing" : "Put On"); });
         }
+    };
+    // Search Clothing & Hair on the live pages: the live Category page's rows, from every category at once.
+    ui::get(g_liveSearch).rebuild = [](ui::Menu& m) {
+        m.action("Search...", "Type part of a name or colour, e.g. \"denim\", \"red\", \"braids\" or \"sunglasses\".",
+                 [] { search(g_liveSearch); })
+            .val([] { return ui::get(g_liveSearch).filter.empty() ? i18n::tr("(type)") : "\"" + ui::get(g_liveSearch).filter + "\""; });
+        if (m.filter.empty()) return;
+        m.action("Clear Search", "Start a new search.", [] { ui::get(g_liveSearch).filter.clear(); ui::refresh(); });
+        const Body body = liveBody();
+        const std::string f = util::lower(m.filter);
+        const Ped p = liveTarget();
+        std::vector<uint32_t> on;
+        if (alive(p))
+            for (const Piece& q : piecesOn(p)) on.push_back(q.item);
+        constexpr int kMaxRows = 400;
+        int shown = 0, matched = 0;
+        for (int i = 0; i < kItemCount; ++i) {
+            const CatItem& c = kItems[i];
+            if (c.cat >= kCatCount || !fitsBody(i, body) || isBody(c.id)) continue;
+            const std::string name = label(c) + genderTag(c, g_liveAllGenders);
+            const std::string cat = catTitle(c.cat, body.male);
+            if (util::lower(name).find(f) == std::string::npos && util::lower(cat).find(f) == std::string::npos) continue;
+            if (++matched > kMaxRows) continue;
+            ++shown;
+            const uint32_t idv = c.id;
+            const bool wearing = std::find(on.begin(), on.end(), idv) != on.end();
+            m.action(name + "  (" + cat + ")",
+                     util::fmt(i18n::tr(wearing ? "Wearing it now: select to take it off. Item 0x%08X.%s" : "Select to put it on. Item 0x%08X.%s").c_str(), idv,
+                               c.gender == 1 ? i18n::tr(" Men's.").c_str() : c.gender == 2 ? i18n::tr(" Women's.").c_str() : "") + flagNote(c),
+                     [idv, name, wearing] { if (wearing) liveOff(idv, 0, name); else livePut(idv, name); })
+                .val([wearing] { return i18n::tr(wearing ? "Wearing" : "Put On"); });
+        }
+        if (!matched)
+            m.info("No Matches", "Nothing in Clothing or Hair & Body has that in its name or category.");
+        else if (matched > shown)
+            m.info("More Matches", "Only the first ones are listed: type more of the name to narrow it down.",
+                   [shown, matched] { return util::fmt("%d / %d", shown, matched); });
     };
     ui::get(g_liveWearing).rebuild = [](ui::Menu& m) {
         const Ped p = liveTarget();
