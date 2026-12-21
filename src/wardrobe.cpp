@@ -5597,9 +5597,21 @@ void tick() {
         if (id && !owned(id)) buy.push_back(id);
     }
     const std::string what = title.empty() ? i18n::tr("the imported outfit") : "\"" + title + "\"";
-    if (buy.empty()) return applyList(list, what);
     const Ped ped = storyPed();
-    jobs::post(i18n::tr("Adding the outfit to the wardrobe").c_str(), [buy, ped, list, what] {
+    const std::string who = whoLabel();
+    jobs::post(i18n::tr("Adding the outfit to the wardrobe").c_str(), [buy, ped, list, what, who] {
+        // Pieces Kerosene put on outside the wardrobe (a cap the game wouldn't add, an earlier import's) aren't owned and
+        // aren't the wardrobe's, so the outfit change left them on: over the new outfit, and the game's wardrobe then
+        // wouldn't save it ("not all clothes are owned"). Those the outfit doesn't have come off first.
+        std::vector<uint32_t> keep;
+        for (const std::string& h : util::split(list, ',')) keep.push_back(uint32_t(strtoul(h.c_str(), nullptr, 16)));
+        int liveOff = 0;
+        for (const auto& [item, cat] : storyLivePieces()) {
+            if (std::find(keep.begin(), keep.end(), item) != keep.end() || storyPed() != ped) continue;
+            if (takeOffPed(ped, who, item, cat, itemName(item), true)) ++liveOff;
+            util::log("wardrobe: gtafits import: took %08X %s off (put on outside the wardrobe)", item, itemName(item).c_str());
+        }
+        if (buy.empty()) return applyList(list, what);
         reload();
         std::vector<uint32_t> todo;
         for (uint32_t id : buy) {
@@ -5623,15 +5635,24 @@ void tick() {
         // What the transaction didn't book (a hairstyle, a piece it refused) goes through the game's give, as selecting a
         // piece that isn't in the wardrobe yet does; the game won't save an outfit with a piece the character doesn't own.
         std::string still;
+        std::vector<uint32_t> drop;
         for (uint32_t id : buy) {
             if (owned(id) || storyPed() != ped) continue;
-            if (!ensureOwned(id)) still += (still.empty() ? "" : ", ") + itemName(id) + util::fmt(" (%08X)", id);
+            if (!ensureOwned(id)) {
+                still += (still.empty() ? "" : ", ") + itemName(id);
+                drop.push_back(id);
+            }
         }
-        if (!still.empty()) {
-            util::log("wardrobe: gtafits import: still not owned: %s", still.c_str());
-            util::notify(i18n::tr("Not in the wardrobe (the game wouldn't add it): %s").c_str(), still.c_str());
-        }
-        applyList(list, what);
+        // A piece the game won't let the character own stays off: worn, it would keep the game's wardrobe from saving the
+        // outfit.
+        std::string wear;
+        for (uint32_t id : keep)
+            if (id && std::find(drop.begin(), drop.end(), id) == drop.end()) wear += (wear.empty() ? "" : ",") + util::fmt("%08X", id);
+        util::log("wardrobe: gtafits import: %d piece(s) from outside the wardrobe off, %zu left out (can't be owned)", liveOff, drop.size());
+        if (!still.empty())
+            util::notify(i18n::tr("Left out, the game won't let them be owned: %s").c_str(), still.c_str());
+        if (wear.empty()) return util::notify(i18n::tr("%s: nothing left to put on").c_str(), what.c_str());
+        applyList(wear, what);
     });
 }
 }  // namespace gtafits
